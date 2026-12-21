@@ -1,21 +1,22 @@
 # monitor-agent
 
-跨平台预编译二进制集合，派生自官方 Linux agent [`monitor-probe/agent`](https://github.com/monitor-probe/agent)（Cargo 包名 `monitor-agent` v1.1.0）。
+跨平台预编译二进制集合，派生自官方 Linux agent [`monitor-probe/agent`](https://github.com/monitor-probe/agent)（Cargo 包名 `monitor-agent`，当前跟随上游 **v1.3.1**）。
+
+> **自动编译**：本仓库已配置 GitHub Actions（`sync.yml`），每 6 小时检测上游最新 tag，自动叠加 macOS 采集层补丁并交叉编译三平台、发布同名 Release。上游发新版后无需手动重编。详见文末「自动编译」。
 
 协议层（WebSocket / JSON-RPC / 重连 / 上报节拍）完全复用原版，各平台的差异只在**采集层**：macOS 用新写的 BSD 版 `collect_darwin.rs`，MT7621 走 musl 静态链接的 Linux 版。上报字段集合与 Linux 版逐字段一致（见文末），hub 侧无需任何改动。
 
 ---
 
-## 1. 下载（Release `v1.1.0`）
+## 1. 下载（最新 Release `v1.3.1`）
 
 | 文件 | 平台 | 可执行格式 | 大小 | sha256 |
 |---|---|---|---|---|
-| `monitor-agent-aarch64` | Linux aarch64 | ELF64 | — | 见 Release 页面 |
-| `monitor-agent-darwin-arm64-v3` | macOS Apple Silicon | Mach-O arm64 | 1.13 MB | `7bd7aba0c7f734ee0135bd73aa4181e4a6dad1ca765b0265882f57cd6c65bdc5` |
-| `monitor-agent-darwin-x86_64-v3` | macOS Intel | Mach-O x86_64 | 1.36 MB | `7e21762a0afb8b3f18d51b06350816e86eeba2fdf9dca9c4cf8747463ec8f797` |
-| `monitor-agent-mt7621` | MT7621 路由器（OpenWrt / mipsel） | ELF32 mipsel 静态 musl | 1.88 MB | `8a5d37c3c5bbf6c3ed2822753881e8e95fa83ff90b68dff067c3a80107603c31` |
+| `monitor-agent-darwin-arm64` | macOS Apple Silicon | Mach-O arm64 | 1,164,032 B | `489a26e83dbf5e41b7ca3fc236174c6712231688576fe4a14f0fe73cc2aad29e` |
+| `monitor-agent-darwin-x86_64` | macOS Intel | Mach-O x86_64 | 1,389,392 B | `b0e3cfc8fe9f1517806561d3a16a8b3d99e87e95e3dee45a555110a44e307515` |
+| `monitor-agent-mt7621` | MT7621 路由器（OpenWrt / mipsel） | ELF32 mipsel 静态 musl | 1,977,100 B | `dbef1531a75091ab64ccdf9159ef3f76086794283ba498e6d2163b40503d275b` |
 
-> 两个 macOS 二进制为 **v3**：修复了网卡流量计数器 `NET_RT_IFLIST2` 的 selector 探测（真机实测命中 selector 6）。`-v3` 即该修复版，是当前推荐版本。
+> 三个二进制均由上游 `monitor-probe/agent` v1.3.1 源码编译（macOS 叠加 `collect_darwin.rs` 采集层，MT7621 直接用原版 Linux 采集层）。历史版本 v1.1.0 / v1.2.0 / v1.2.1 的 Release 仍保留。
 
 ---
 
@@ -52,14 +53,14 @@ curl -fsSL https://<hub>/install.sh | sh -s -- \
 
 ```bash
 # 1) 下载并清 Gatekeeper 隔离属性（未签名二进制首次运行会被拦）
-curl -fsSL -O https://github.com/99969/monitor-agent/releases/download/v1.1.0/monitor-agent-darwin-x86_64-v3
-xattr -dr com.apple.quarantine monitor-agent-darwin-x86_64-v3   # arm64 换对应文件名
+curl -fsSL -O https://github.com/99969/monitor-agent/releases/download/v1.3.1/monitor-agent-darwin-x86_64
+xattr -dr com.apple.quarantine monitor-agent-darwin-x86_64   # arm64 换对应文件名
 
 # 2) 前台跑一次，确认面板“在线”（Ctrl+C 退出）
-./monitor-agent-darwin-x86_64-v3 --server https://<hub> --token <token> --interval 1
+./monitor-agent-darwin-x86_64 --server https://<hub> --token <token> --interval 1
 
 # 3) 确认无误后装成 launchd 常驻（关掉终端也不掉）
-sudo install -m 755 monitor-agent-darwin-x86_64-v3 /usr/local/bin/monitor-agent
+sudo install -m 755 monitor-agent-darwin-x86_64 /usr/local/bin/monitor-agent
 sudo sh -c 'cat > /Library/LaunchDaemons/com.monitor.agent.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -111,7 +112,7 @@ ssh root@192.168.1.1 "echo '/usr/bin/monitor-agent --server https://<hub> --toke
 
 - Rust：`rustup toolchain install nightly-x86_64-pc-windows-gnu --profile minimal --component rust-src`（**必须用 gnu 宿主**而非 msvc，否则 msvc 的 `link.exe` 会被 Git Bash 的 `link` 抢占而失败）。
 - 交叉 C 编译器 / 链接器：**Zig 0.13.0**（`zig cc` 自带 Mach-O / ELF 链接器，无需 Xcode 或 GNU 交叉工具链）。
-- 源码：`monitor-probe/agent`（即本仓库对应的 `monitor-agent` v1.1.0）。
+- 源码：`monitor-probe/agent`（即本仓库对应的 `monitor-agent` v1.3.1）。
 
 ### 4.1 macOS（aarch64 / x86_64）
 
@@ -158,17 +159,35 @@ cargo +nightly-x86_64-pc-windows-gnu build \
 ## 5. 上报字段契约（与 Linux 版一致）
 
 ```
-Facts   : hostname os kernel arch virt cpu_name cpu_cores mem_total
-          swap_total disk_total agent_version ipv4 ipv6
+Facts   : hostname os kernel arch virt cpu_name cpu_cores agent_version ipv4 ipv6
 Metrics : boot_id iface uptime cpu load[3] mem_total mem_used
           swap_total swap_used disk_total disk_used
           net_rx_total net_tx_total net_rx net_tx tcp udp procs
 ```
 
-macOS 仅有的语义差异：`swap` 是 `/private/var/vm` 下按需增长文件、总量每轮重读；`boot_id` 用 `kern.boottime`（epoch 秒）代替；`virt` 仅识别 Apple 虚拟化框架；挂载遮蔽提示恒为空。MT7621 走标准 Linux musl 路径，字段与 Linux 完全一致。
+> v1.3 起 `mem_total / swap_total / disk_total` 从 `Facts` 移到首个 hello 的 `capacities()` 中下发（避免浮动总量每分钟重发 hello）；连接期间 hub 声明的 sticky 字段在值未变时省略；每 60s 重查一次 facts，地址变化会另发 hello。`Facts` 新增 `PartialEq`。
+
+macOS 仅有的语义差异：`swap` 是 `/private/var/vm` 下按需增长文件、总量每轮重读；`boot_id` 用 `kern.boottime`（epoch 秒）代替；`virt` 仅识别 Apple 虚拟化框架；`shadowed_mounts / hidden_mounts / unreadable_mounts` 恒为空（macOS 无 PID1 namespace / ProtectHome 场景）。MT7621 走标准 Linux musl 路径，字段与 Linux 完全一致。
+
+---
+
+## 7. 自动编译（GitHub Actions）
+
+本仓库是**补丁层**而非源码 fork：上游 `monitor-probe/agent` 是纯 Linux，没有 macOS 采集层。macOS 支持以 `collect_darwin.rs` + 一个幂等补丁脚本的形式维护在仓库里。
+
+`.github/workflows/sync.yml` 每 6 小时（也可手动 `workflow_dispatch`）执行：
+
+1. 读取上游最新 tag；
+2. 克隆该 tag，运行 `ci-scripts/patch_source.py` 叠加 macOS 补丁（复制 `collect_darwin.rs`、`main.rs` 加 cfg 门控、加 macOS-scoped `libc` 依赖）；
+3. **darwin 双架构**在 `macos-latest` 上原生编译（无需 Zig / build-std）；
+4. **MT7621** 在 `ubuntu-latest` 上用 Zig 0.13 + nightly `-Z build-std` 编译；
+5. 若同名 Release 不存在则发布三个二进制。
+
+补丁脚本锚定在稳定的上游标记（`mod collect;` / `[dev-dependencies]`），能容忍依赖版本升级。**局限**：若上游改动公共契约（`Facts` / `Metrics` / `capacities` 等），需手动更新 `collect_darwin.rs`，否则对应 CI 会编译失败——这是提示需要适配的信号，不会发布坏二进制。
 
 ---
 
 ## 6. 许可
 
 沿用上游 `monitor-probe/agent` 的 MIT 许可。
+
