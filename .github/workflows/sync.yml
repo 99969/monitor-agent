@@ -1,0 +1,205 @@
+# Auto-sync upstream monitor-probe/agent and cross-compile three binaries.
+#
+# This repo is a PATCH LAYER, not a source fork:
+#   * upstream is Linux-only and has no macOS collector;
+#   * our macOS support lives in `collect_darwin.rs` (repo root) + a small
+#     main.rs / Cargo.toml patch applied at build time.
+#
+# Flow (every 6h + manual dispatch):
+#   1. detect latest upstream tag
+#   2. clone that tag, apply the macOS patch
+#   3. build darwin (aarch64 + x86_64) on a macOS runner  -> native, no Zig
+#   4. build mt7621 (mipsel, soft-float, musl) on Linux + Zig 0.13 + nightly -Z build-std
+#   5. publish to a GitHub Release named after the upstream tag (skip if exists)
+#
+# Repo layout this workflow expects:
+#   collect_darwin.rs          (macOS collector, copied into src/)
+#   ci-scripts/zig-cc-mipsel.py
+#   ci-scripts/zig-ar-mipsel.py
+#   Cargo.lock                 (optional; pins dependency versions)
+#   .github/workflows/sync.yml
+
+name: sync-and-build
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # every 6 hours (UTC)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  # ------------------------------------------------------------------ #
+  # Prepare: clone upstream @ latest tag, apply macOS patch, ship source
+  # ------------------------------------------------------------------ #
+  prepare:
+    name: prepare patched source
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4   # our patch layer repo (collect_darwin.rs, ci-scripts)
+
+      - name: Latest upstream tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(gh api repos/monitor-probe/agent/releases/latest --jq .tag_name)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Upstream latest tag: $TAG"
+
+      - name: Clone upstream @ tag
+        run: |
+          git clone --depth 1 --branch "${{ steps.tag.outputs.tag }}" \
+            https://github.com/monitor-probe/agent upstream
+          rm -rf upstream/.git
+
+      - name: Apply macOS patch
+        run: |
+          set -e
+          # Idempotent patcher: copies collect_darwin.rs, gates main.rs, and adds
+          # a macOS-scoped libc dep. Anchors on `mod collect;` / `[dev-dependencies]`
+          # so version bumps (if-addrs 0.15->0.16 etc.) do not break it.
+          python3 ci-scripts/patch_source.py upstream
+          cp -r ci-scripts upstream/ci-scripts
+          echo "--- patched main.rs head ---"; head -8 upstream/src/main.rs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: upstream
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ #
+  # Darwin: native build of both Apple arches on macOS runner
+  # ------------------------------------------------------------------ #
+  build-darwin:
+    name: darwin (aarch64 + x86_64)
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: src
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Build + strip + stage
+        run: |
+          cd src
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          strip target/aarch64-apple-darwin/release/monitor-agent
+          strip target/x86_64-apple-darwin/release/monitor-agent
+          mkdir -p stage
+          cp target/aarch64-apple-darwin/release/monitor-agent stage/monitor-agent-darwin-arm64
+          cp target/x86_64-apple-darwin/release/monitor-agent stage/monitor-agent-darwin-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin
+          path: src/stage/monitor-agent-darwin-*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ #
+  # MT7621: Zig cross-compile on Linux runner
+  # ------------------------------------------------------------------ #
+  build-mipsel:
+    name: mt7621 (mipsel musl)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: source
+          path: src
+
+      - name: Install Zig 0.13.0
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: "0.13.0"
+
+      - name: Rust nightly + rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: .cargo/config.toml (mipsel, CI paths)
+        run: |
+          cd src
+          chmod +x ci-scripts/*.py
+          mkdir -p .cargo
+          cat > .cargo/config.toml <<'EOF'
+          [target.mipsel-unknown-linux-musl]
+          linker = "ci-scripts/zig-cc-mipsel.py"
+          ar = "ci-scripts/zig-ar-mipsel.py"
+
+          [env]
+          ZIG_EXE = "zig"
+          CC_MIPSEL_UNKNOWN_LINUX_MUSL = "ci-scripts/zig-cc-mipsel.py"
+          AR_MIPSEL_UNKNOWN_LINUX_MUSL = "ci-scripts/zig-ar-mipsel.py"
+          EOF
+
+      - name: Build + strip + stage
+        run: |
+          cd src
+          cargo +nightly build -Z build-std=std,panic_abort --release --target mipsel-unknown-linux-musl
+          mkdir -p stage
+          zig objcopy --strip-all target/mipsel-unknown-linux-musl/release/monitor-agent stage/monitor-agent-mt7621
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mipsel
+          path: src/stage/monitor-agent-mt7621
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------ #
+  # Release: assemble + publish (skip if release already exists)
+  # ------------------------------------------------------------------ #
+  release:
+    name: publish release
+    needs: [prepare, build-darwin, build-mipsel]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble
+        run: |
+          mkdir -p out
+          cp artifacts/darwin/monitor-agent-darwin-arm64 out/
+          cp artifacts/darwin/monitor-agent-darwin-x86_64 out/
+          cp artifacts/mipsel/monitor-agent-mt7621 out/
+          ls -la out
+
+      - name: Skip if release exists
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG already exists — skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish to GitHub Release
+        if: steps.check.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
+          files: out/monitor-agent-*
+          generate_release_notes: true
